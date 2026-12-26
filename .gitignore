@@ -1,0 +1,8 @@
+node_modules/
+.wrangler/
+.dev.vars
+.env
+web/node_modules/
+web/dist/
+eval/results/*.raw.json
+.DS_Store

@@ -1,0 +1,37 @@
+{
+  "$schema": "node_modules/wrangler/config-schema.json",
+  "//": "Local test config: same Worker, stub assets, so frontend rebuilds do not reload it. Use: npx wrangler dev -c wrangler.test.jsonc --port 8788 --persist-to .wrangler/test-state",
+  "name": "twiggy-genie",
+  "main": "src/worker/index.ts",
+  "compatibility_date": "2026-12-01",
+  "compatibility_flags": ["nodejs_compat"],
+  "observability": { "enabled": true },
+  "assets": {
+    "directory": "test/stub-assets",
+    "binding": "ASSETS",
+    "not_found_handling": "single-page-application",
+    "run_worker_first": ["/api/*", "/mcp", "/mcp/*", "/.well-known/*", "/health"]
+  },
+  "d1_databases": [
+    {
+      "binding": "DB",
+      "database_name": "twiggy",
+      "database_id": "746a79a0-6a00-4c01-8041-d631639cb1fb",
+      "migrations_dir": "migrations"
+    }
+  ],
+  "triggers": { "crons": ["* * * * *"] },
+  "vars": {
+    "GEMINI_MODEL": "gemini-3.5-flash-lite",
+    "GEMINI_FALLBACK_MODELS": "gemini-3.1-flash-lite",
+    "GEMINI_THINKING_LEVEL": "low",
+    "SIM_SECONDS_PER_MINUTE": "3",
+    "ACCEPT_AFTER_SECONDS": "20",
+    "PREPARING_AFTER_SECONDS": "45",
+    "CONFIRMATION_TTL_SECONDS": "600",
+    "HIGH_VALUE_THRESHOLD": "2000",
+    "EVAL_TOKEN_ENABLED": "true",
+    "GENIE_DAILY_TURN_LIMIT": "300",
+    "GENIE_GLOBAL_DAILY_TURN_LIMIT": "3000"
+  }
+}

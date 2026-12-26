@@ -1,0 +1,34 @@
+{
+  "name": "twiggy-genie",
+  "version": "1.0.0",
+  "private": true,
+  "type": "module",
+  "description": "Twiggy commerce API, remote MCP server and the Genie ordering agent on Cloudflare Workers + D1",
+  "scripts": {
+    "seed:sql": "node scripts/build-seed.mjs",
+    "db:migrate:local": "wrangler d1 migrations apply twiggy --local",
+    "db:migrate:remote": "wrangler d1 migrations apply twiggy --remote",
+    "build:web": "npm --prefix web run build",
+    "dev": "wrangler dev --port 8787",
+    "deploy": "npm run build:web && wrangler deploy",
+    "typecheck": "tsc --noEmit",
+    "test": "vitest run",
+    "eval": "node eval/run-evals.mjs"
+  },
+  "dependencies": {
+    "@cfworker/json-schema": "^4.2.0",
+    "@modelcontextprotocol/sdk": "^1.32.3",
+    "hono": "^5.0.6",
+    "zod": "^4.6.7"
+  },
+  "devDependencies": {
+    "@cloudflare/workers-types": "^5.20261223.1",
+    "typescript": "^7.1.2",
+    "vitest": "^5.1.2",
+    "wrangler": "^4.177.0"
+  },
+  "allowScripts": {
+    "esbuild@0.28.2": true,
+    "workerd@1.20261217.1": true
+  }
+}
