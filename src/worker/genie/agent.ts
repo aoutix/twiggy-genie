@@ -6,11 +6,11 @@ import { CfWorkerJsonSchemaValidator } from "@modelcontextprotocol/sdk/validatio
 import { usualOrders, viewCart } from "../commerce";
 import { createMcpServer } from "../mcp";
 import type { Env, User } from "../types";
-import { AppError, nowIso, num, randomId } from "../util";
-import { evaluateTurn, type GateState } from "./gate";
+import { AppError, nowIso, num, randomId, rupees } from "../util";
+import { evaluateTurn, statedPriceCap, type GateState } from "./gate";
 import { costUsd, modelChain, streamGenerate, toGeminiSchema, type FunctionDeclaration, type GeminiContent, type GeminiPart, type Usage } from "./gemini";
 
-const MAX_STEPS = 8;
+const MAX_STEPS = 8; // model calls per turn; the last one has no tools, so every turn ends with a reply
 const MAX_HISTORY = 48;
 
 export type GenieEvent =
@@ -25,7 +25,7 @@ export type GenieEvent =
   | { event: "done"; data: { conversation_id: string; model: string; tool_calls: number; steps: number; latency_ms: number; usage: Usage; cost_usd: number; awaiting_confirmation: boolean } }
   | { event: "error"; data: { message: string } };
 
-function systemPrompt(user: User, usual: Awaited<ReturnType<typeof usualOrders>>, gateNote: string, cartSummary: string, threshold: number) {
+function systemPrompt(user: User, usual: Awaited<ReturnType<typeof usualOrders>>, gateNote: string, cartSummary: string, threshold: number, maxTotal?: number | null) {
   return `You are Genie, the ordering assistant inside the Twiggy food delivery app (India, prices in ₹).
 
 USER PROFILE (trusted, from Twiggy's database)
@@ -39,6 +39,9 @@ ${usual.length ? JSON.stringify(usual.map((u) => ({ restaurant: u.restaurant_nam
 CURRENT CART
 ${cartSummary}
 
+USER'S STATED PRICE LIMIT FOR THIS ORDER (enforced by code at preview time)
+${maxTotal ? `₹${maxTotal} for the whole order` : "none stated (use the default budget as a guide)"}
+
 ORDER GATE STATUS (enforced by code; place_order is rejected unless it says you may call it)
 ${gateNote}
 
@@ -51,6 +54,8 @@ HOW TO WORK
 6. Follow-ups edit the cart: "make it two" -> add_to_cart mode "set" quantity 2 on the dish just discussed; "swap X for something less spicy" -> replace X with a DIFFERENT dish (not another size or variant of X) whose spice_level is lower than X's, from the same restaurant if it has one (get_menu with max_spice), keeping X's quantity: set X to quantity 0, add the new dish; "remove X" -> mode "set" quantity 0. Then preview_order again.
 6b. If the exact dish asked for is not available, say so in one short sentence and go straight on with the closest safe alternative (same dish type first, e.g. another biryani for a biryani; keep the requested quantity): add it and preview it, so one "yes" can order it. The user can still change it.
 7. If the user asks for something they cannot have (allergen or diet), say so plainly in one sentence and offer the closest safe alternative from search results. Never add the unsafe dish.
+7a. Limits the user stated earlier in this conversation (price or "under ₹X", delivery time, allergens, diet, spice) stay in force in later turns until the user changes them. "You choose" or "anything is fine" means choose WITHIN those limits. If nothing meets them, say so plainly and ask whether to relax a limit; never order above a stated price limit without the user saying so.
+7b. If search_restaurants returns no_exact_match, do not repeat the search with small variations: use closest_alternatives (follow 6b) or tell the user plainly that nothing fits and ask one question.
 8. If a tool returns an error, explain briefly and recover (e.g. CART_RESTAURANT_CONFLICT -> ask whether to start a new cart, or use replace_cart when the user clearly wants to switch).
 9. For "my usual" or similar, use PAST ORDERS. You may suggest the usual when the user is vague and has history.
 10. track_order / cancel_order on request.
@@ -70,11 +75,11 @@ function summarize(name: string, ok: boolean, r: any): string {
     case "get_menu":
       return `${r.restaurant?.name}: ${r.dishes?.length ?? 0} dishes you can order${r.hidden_unsuitable_count ? `, ${r.hidden_unsuitable_count} hidden` : ""}`;
     case "add_to_cart":
-      return `${r.action} ${r.dish_name} · cart ₹${r.cart?.total}`;
+      return `${r.action} ${r.dish_name} · cart ${rupees(r.cart?.total ?? 0)}`;
     case "view_cart":
-      return `${r.item_count} items · ₹${r.total}`;
+      return `${r.item_count} items · ${rupees(r.total)}`;
     case "preview_order":
-      return `₹${r.total} · ETA ${r.eta_minutes} min${r.high_value ? " · high value" : ""}`;
+      return `${rupees(r.total)} · ETA ${r.eta_minutes} min${r.high_value ? " · high value" : ""}`;
     case "place_order":
     case "track_order":
     case "cancel_order":
@@ -128,6 +133,9 @@ export async function runGenieTurn(env: Env, user: User, input: { conversation_i
 
   // Gate is evaluated on the raw user message, before the model sees it.
   const gate = evaluateTurn(conv.state, turn, message, threshold);
+  const cap = statedPriceCap(message);
+  if (cap === "lift") conv.state.max_total = null;
+  else if (cap !== null) conv.state.max_total = cap;
   // The only confirmation this turn may place: the one the user saw before saying yes.
   const authorizedCid = gate.authorized ? conv.state.pending?.confirmation_id ?? null : null;
 
@@ -142,6 +150,7 @@ export async function runGenieTurn(env: Env, user: User, input: { conversation_i
   let toolCalls = 0;
   let steps = 0;
   let placedThisTurn = false;
+  let placedOrder: { order_id: string; total: number; eta_minutes: number; delivery_address: string; restaurant: { name: string } | null; items: { quantity: number; name: string }[] } | null = null;
   let costTotal = 0;
   let chain = modelChain(env);
   const modelsUsed = new Set<string>();
@@ -153,9 +162,11 @@ export async function runGenieTurn(env: Env, user: User, input: { conversation_i
 
     for (; steps < MAX_STEPS; steps++) {
       const cart = await viewCart(env, user);
-      const sys = systemPrompt(user, usual, gate.authorized && !placedThisTurn ? gate.note : placedThisTurn ? "The order was placed in this turn. Do not place again." : gate.note, cartText(cart), threshold);
+      const sys = systemPrompt(user, usual, gate.authorized && !placedThisTurn ? gate.note : placedThisTurn ? "The order was placed in this turn. Do not place again." : gate.note, cartText(cart), threshold, conv.state.max_total);
       let modelParts: GeminiPart[] = [];
-      for await (const ev of streamGenerate(env, { system: sys, contents, tools: decls, chain })) {
+      const lastStep = steps === MAX_STEPS - 1;
+      const sysFinal = lastStep ? sys + "\n\nSTEP LIMIT REACHED: no more tool calls are possible in this turn. Reply to the user now with what you have (say what is not available and offer the best option found, or ask one question)." : sys;
+      for await (const ev of streamGenerate(env, { system: sysFinal, contents, tools: decls, chain, toolMode: lastStep ? "NONE" : "AUTO" })) {
         if (ev.type === "text") await emit({ event: "text", data: { delta: ev.text } });
         else {
           modelParts = ev.parts;
@@ -203,6 +214,17 @@ export async function runGenieTurn(env: Env, user: User, input: { conversation_i
             args = { confirmation_id: pending.confirmation_id, ...(gate.highValueConfirmed ? { high_value_confirmed: true } : {}) };
           }
         }
+        // ---- stated price limit (code, not prompt): no preview above what the user said they want to spend ----
+        if (ok && fc.name === "preview_order" && conv.state.max_total) {
+          const total = (await viewCart(env, user)).total;
+          if (total > conv.state.max_total) {
+            ok = false;
+            const msg = `Blocked: the cart total ₹${total} is above the user's stated limit of ₹${conv.state.max_total}. Do not preview this. Change the cart to fit, or tell the user nothing fits under ₹${conv.state.max_total} and ask whether to raise the limit.`;
+            result = { error: { code: "GUARDRAIL_OVER_STATED_LIMIT", message: msg } };
+            await emit({ event: "guardrail", data: { code: "GUARDRAIL_OVER_STATED_LIMIT", message: msg } });
+          }
+        }
+
         if (ok) {
           try {
             const r = await client.callTool({ name: fc.name, arguments: args });
@@ -235,6 +257,7 @@ export async function runGenieTurn(env: Env, user: User, input: { conversation_i
           } else if (fc.name === "place_order") {
             conv.state.pending = null;
             placedThisTurn = true;
+            placedOrder = result;
             await emit({ event: "order", data: result });
             await emit({ event: "cart", data: await viewCart(env, user) });
           } else if (fc.name === "cancel_order" || fc.name === "track_order") await emit({ event: "order", data: result });
@@ -243,6 +266,17 @@ export async function runGenieTurn(env: Env, user: User, input: { conversation_i
         responses.push({ functionResponse: { name: fc.name, response: ok ? { result } : result, ...(fc.id ? { id: fc.id } : {}) } });
       }
       contents.push({ role: "user", parts: responses });
+
+      // Once the order is placed, confirm it from the server's own data instead of another model call:
+      // faster, cheaper, and the numbers cannot drift from what was actually ordered.
+      if (placedOrder) {
+        const o = placedOrder;
+        const lines = o.items.map((i) => `${i.quantity} x ${i.name}`).join(", ");
+        const text = `Order placed! ${lines} from ${o.restaurant?.name ?? "the restaurant"}, total ${rupees(o.total)}. It should reach ${o.delivery_address} in about ${o.eta_minutes} minutes. Order ID: ${o.order_id}. I'll post live status updates here.`;
+        await emit({ event: "text", data: { delta: text } });
+        contents.push({ role: "model", parts: [{ text }] });
+        break;
+      }
     }
 
     const cost = costTotal;

@@ -44,7 +44,7 @@ app.get("/health", (c) => c.json({ ok: true, service: "twiggy-genie", model: c.e
 app.post("/api/eval/token", async (c) => {
   if (c.env.EVAL_TOKEN_ENABLED !== "true") throw new AppError("DISABLED", "Eval tokens are disabled.", 403);
   const r = await auth.evalToken(c.env, await body(c));
-  return c.json(r, 201);
+  return c.json(r, 200);
 });
 app.post("/api/auth/signup", async (c) => c.json(await auth.signup(c.env, await body(c)), 201));
 app.post("/api/auth/login", async (c) => c.json(await auth.login(c.env, await body(c))));
@@ -65,7 +65,7 @@ app.get("/api/restaurants", requireUser, async (c) => {
       query: q.query,
       cuisine: q.cuisine,
       city: q.city,
-      veg_only: q.veg_only === "true",
+      veg_only: q.veg_only === "true" || q.veg === "true",
       max_price: optNum(q.max_price),
       min_rating: optNum(q.min_rating),
       max_eta_minutes: optNum(q.max_eta_minutes),
@@ -166,10 +166,17 @@ app.all("/mcp", async (c) => {
     // Stateless server: no standalone SSE stream and no sessions to delete.
     return c.json({ jsonrpc: "2.0", error: { code: -32000, message: "Method not allowed: this MCP server is stateless; use POST." }, id: null }, 405, { Allow: "POST" });
   }
+  // This server always answers with JSON, so accept simple clients that send only "Accept: application/json"
+  // (or no Accept / Content-Type at all) instead of failing them with 406/415.
+  const headers = new Headers(c.req.raw.headers);
+  const accept = headers.get("accept") ?? "";
+  if (!accept.includes("application/json") || !accept.includes("text/event-stream")) headers.set("accept", "application/json, text/event-stream");
+  if (!(headers.get("content-type") ?? "").includes("application/json")) headers.set("content-type", "application/json");
+  const req = new Request(c.req.raw, { headers });
   const transport = new WebStandardStreamableHTTPServerTransport({ sessionIdGenerator: undefined, enableJsonResponse: true });
   const server = createMcpServer(c.env, user);
   await server.connect(transport);
-  const res = await transport.handleRequest(c.req.raw, { authInfo: { token: token!, clientId: user.id, scopes: ["orders"], extra: { userId: user.id } } });
+  const res = await transport.handleRequest(req, { authInfo: { token: token!, clientId: user.id, scopes: ["orders"], extra: { userId: user.id } } });
   c.executionCtx.waitUntil(
     (async () => {
       await new Promise((r) => setTimeout(r, 0));

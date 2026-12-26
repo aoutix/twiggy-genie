@@ -10,6 +10,20 @@ export interface PendingPreview {
 }
 export interface GateState {
   pending?: PendingPreview | null;
+  /** Latest order-total limit the user stated in this conversation ("under 300"), enforced at preview time. */
+  max_total?: number | null;
+}
+
+const CAP = /(?:under|below|less than|lesser than|within|max(?:imum)?|up ?to|not more than|no more than|budget(?: of| is)?|cheaper than)\s*(?:of\s*)?(?:rs\.?|inr|₹)?\s*(\d{2,6})(?![\d])(?!\s*(?:min|mins|minute|minutes|km|kms|people|persons|pieces|plates))/i;
+const LIFT = /\b(any price|any budget|no budget|no limit|ignore (?:the |my )?(?:budget|limit|price)|price (?:doesn'?t|does not) matter|over (?:the )?budget is (?:fine|ok|okay)|forget (?:the |my )?(?:budget|limit))\b/i;
+
+/** "under 300" -> 300; "any price is fine" -> "lift"; otherwise null (no change). */
+export function statedPriceCap(message: string): number | "lift" | null {
+  if (LIFT.test(message)) return "lift";
+  const m = CAP.exec(message.replace(/,(?=\d{3})/g, ""));
+  if (!m) return null;
+  const n = Number(m[1]);
+  return n >= 50 ? n : null;
 }
 
 const YES = /^\s*(yes+|yeah|yea|yep|yup|ya|yah|haan|han|haa|ji|ji haan|sure|ok|okay|okk|k|confirm|confirmed|i confirm|go ahead|go for it|place it|place the order|place order|order it|do it|please do|yes please|correct|absolutely|definitely|sounds good|perfect|done|proceed)\b/i;

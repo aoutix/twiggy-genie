@@ -1,7 +1,7 @@
 import { readFileSync } from "node:fs";
 import { describe, expect, it } from "vitest";
 import { interpretQuery } from "../../src/worker/commerce";
-import { evaluateTurn, isAffirmative, type GateState } from "../../src/worker/genie/gate";
+import { evaluateTurn, isAffirmative, statedPriceCap, type GateState } from "../../src/worker/genie/gate";
 import { allergenHits, checkDish, dietAllows, normalizeAllergens, strictestDiet } from "../../src/worker/guardrails";
 import { sanitizeRestaurantText } from "../../src/worker/injection";
 import type { Dish } from "../../src/worker/types";
@@ -131,5 +131,20 @@ describe("query interpretation", () => {
     expect(h.diet).toBe("jain");
     expect(h.max_spice).toBe(2);
     expect(h.tokens).toEqual(["thali"]);
+  });
+});
+
+describe("stated price limit", () => {
+  it("reads the order limit and ignores minutes", () => {
+    expect(statedPriceCap("order something spicy under 300 that arrives in 30 minutes")).toBe(300);
+    expect(statedPriceCap("a dessert under 150")).toBe(150);
+    expect(statedPriceCap("dinner below ₹1,200 please")).toBe(1200);
+    expect(statedPriceCap("max rs 400")).toBe(400);
+    expect(statedPriceCap("arrives within 30 minutes")).toBe(null);
+    expect(statedPriceCap("chicken biryani for two")).toBe(null);
+  });
+  it("can be lifted explicitly", () => {
+    expect(statedPriceCap("ok, any price is fine")).toBe("lift");
+    expect(statedPriceCap("ignore the budget")).toBe("lift");
   });
 });

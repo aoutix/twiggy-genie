@@ -55,7 +55,7 @@ export function modelChain(env: Env): string[] {
 
 export async function* streamGenerate(
   env: Env,
-  req: { system: string; contents: GeminiContent[]; tools: FunctionDeclaration[]; chain?: string[] },
+  req: { system: string; contents: GeminiContent[]; tools: FunctionDeclaration[]; chain?: string[]; toolMode?: "AUTO" | "NONE" },
   signal?: AbortSignal,
 ): AsyncGenerator<StreamEvent> {
   if (!env.GEMINI_API_KEY) throw new Error("GEMINI_API_KEY is not configured on the server.");
@@ -64,7 +64,7 @@ export async function* streamGenerate(
     systemInstruction: { parts: [{ text: req.system }] },
     contents: req.contents,
     tools: req.tools.length ? [{ functionDeclarations: req.tools }] : undefined,
-    toolConfig: { functionCallingConfig: { mode: "AUTO" } },
+    toolConfig: { functionCallingConfig: { mode: req.toolMode ?? "AUTO" } },
     generationConfig: { temperature: 0.2, maxOutputTokens: 4096, thinkingConfig: thinkingConfig(env, model) },
   });
   // Try each model in the chain; on overload (5xx), rate limit (429) or a stalled stream move to the next one.

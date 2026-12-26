@@ -1,0 +1,32 @@
+name: ci
+on:
+  push:
+  pull_request:
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24
+          cache: npm
+          cache-dependency-path: |
+            package-lock.json
+            web/package-lock.json
+      - run: npm ci
+      - run: npm ci --prefix web
+      - name: Type-check the Worker
+        run: npx tsc --noEmit
+      - name: Unit tests (guardrails over the whole dataset, injection sanitiser, confirmation gate)
+        run: npx vitest run
+      - name: Seed SQL is up to date with data/
+        run: node scripts/build-seed.mjs && git diff --exit-code migrations/0002_seed.sql
+      - name: Build the web app
+        run: npm run build --prefix web
+      - name: Contract test against a local Worker (official MCP client)
+        run: |
+          npx wrangler d1 migrations apply twiggy --local
+          (npx wrangler dev --port 8787 > wrangler.log 2>&1 &)
+          for i in $(seq 1 60); do curl -sf localhost:8787/health && break; sleep 1; done
+          D1_ARGS="--local" node test/integration/mcp-contract.mjs http://localhost:8787

@@ -82,6 +82,7 @@ const Order = {
   cancel_reason: z.string().optional(),
   timeline: z.array(z.object({ status: Status, reached: z.boolean(), at: z.string().nullable() })),
 };
+const MatchedBy = z.enum(["restaurant_name", "similar_restaurant_name", "cuisine", "dish", "partial_dish_name", "filters_only"]);
 const AllergenList = z.array(z.string()).describe("Extra allergens to avoid for this request (e.g. ['peanut']). Adds to the profile list; can never remove from it.");
 
 // ---------- helpers ----------
@@ -130,7 +131,8 @@ export function createMcpServer(env: Env, user: User): McpServer {
         query: z.string().max(200).optional().describe("Dish, cuisine or restaurant name, e.g. 'paneer biryani', 'Dosa Junction 7'. Words like 'spicy', 'no peanuts', 'jain' are understood as filters."),
         cuisine: z.string().optional().describe("South Indian, North Indian, Chinese, Biryani, Street Food, Healthy, Seafood or Desserts"),
         city: z.string().optional().describe("Defaults to the user's city"),
-        veg_only: z.boolean().optional(),
+        veg_only: z.boolean().optional().describe("Only vegetarian dishes"),
+        veg: z.boolean().optional().describe("Alias of veg_only"),
         diet: Diet.optional().describe("Tighten the diet for this request (cannot loosen the profile diet)"),
         max_price: z.number().positive().optional().describe("Maximum price per dish in rupees"),
         min_rating: z.number().min(0).max(5).optional(),
@@ -154,9 +156,11 @@ export function createMcpServer(env: Env, user: User): McpServer {
           max_spice: z.number().nullable(),
         }),
         total_restaurants: z.number().int(),
+        match_quality: z.enum(["filters_only", "exact", "partial", "none"]).describe("exact: something matches the whole query; partial: only some words match"),
         results: z.array(
           z.object({
             ...RestaurantCard,
+            matched_by: MatchedBy,
             relevance: z.number(),
             matching_dish_count: z.number().int(),
             min_eta_minutes: z.number().int().nullable(),
@@ -166,10 +170,16 @@ export function createMcpServer(env: Env, user: User): McpServer {
         dishes_hidden_for_safety: z.number().int(),
         closed_restaurants_hidden: z.number().int(),
         note: z.string(),
+        no_exact_match: z.boolean().optional(),
+        closest_alternatives: z
+          .array(z.object({ ...RestaurantCard, matched_by: MatchedBy, relevance: z.number(), matching_dish_count: z.number().int(), min_eta_minutes: z.number().int().nullable(), top_dishes: z.array(z.object(DishCard)) }))
+          .optional()
+          .describe("Present when nothing matched: the closest safe options with some filters relaxed"),
+        alternatives_note: z.string().optional(),
       },
       annotations: { readOnlyHint: true, openWorldHint: false },
     },
-    async (args) => run(() => commerce.searchRestaurants(env, user, args)),
+    async ({ veg, ...args }) => run(() => commerce.searchRestaurants(env, user, { ...args, veg_only: args.veg_only || veg })),
   );
 
   server.registerTool(

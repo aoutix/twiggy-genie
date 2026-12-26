@@ -102,11 +102,11 @@ check("confirmation ids are single-use", reuse.error?.code === "CONFIRMATION_USE
 const cartAfter = await call(veg, "view_cart");
 check("cart is empty after ordering", cartAfter.data?.items?.length === 0);
 
-// 3b. expiry: only against a local dev server, by ageing the confirmation in the local D1 database
-if (process.env.LOCAL_D1_ARGS) {
+// 3b. expiry: ages the confirmation directly in D1. D1_ARGS="--local [--persist-to ...]" for a dev server, or "--remote" for the deployed one.
+if (process.env.D1_ARGS) {
   await call(veg, "add_to_cart", { dish_id: "D0001", quantity: 1 });
   const pv3 = await call(veg, "preview_order");
-  execFileSync("npx", ["wrangler", "d1", "execute", "twiggy", "--local", ...process.env.LOCAL_D1_ARGS.split(" "), "--command", `UPDATE confirmations SET expires_at = '2000-01-01T00:00:00.000Z' WHERE id = '${pv3.data.confirmation_id}'`], { stdio: "ignore" });
+  execFileSync("npx", ["wrangler", "d1", "execute", "twiggy", ...process.env.D1_ARGS.split(" "), "--command", `UPDATE confirmations SET expires_at = '2000-01-01T00:00:00.000Z' WHERE id = '${pv3.data.confirmation_id}'`], { stdio: "ignore" });
   const exp = await call(veg, "place_order", { confirmation_id: pv3.data.confirmation_id });
   check("expired confirmation id is rejected", exp.error?.code === "CONFIRMATION_EXPIRED");
   await call(veg, "add_to_cart", { dish_id: "D0001", quantity: 0, mode: "set" });
@@ -132,6 +132,32 @@ const b1 = await call(big, "place_order", { confirmation_id: bpv.data.confirmati
 check("high-value order needs high_value_confirmed", b1.error?.code === "HIGH_VALUE_CONFIRMATION_REQUIRED");
 const b2 = await call(big, "place_order", { confirmation_id: bpv.data.confirmation_id, high_value_confirmed: true });
 check("high-value order with second confirmation succeeds", b2.data?.status === "PLACED");
+
+// 5b. robustness for simple clients and synonyms
+{
+  const r = await fetch(`${BASE}/api/eval/token`, { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ diet: "eggetarian", allergens: ["Milk", "nuts"], city: "bangalore" }) });
+  const j = await r.json();
+  check("eval token: 200, synonyms normalised", r.status === 200 && j.user.diet === "eggetarian" && j.user.city === "Bengaluru" && ["dairy", "peanut", "tree_nut"].every((a) => j.user.allergens.includes(a)), JSON.stringify(j.user?.allergens));
+  const plain = await fetch(`${BASE}/mcp`, { method: "POST", headers: { "content-type": "application/json", accept: "application/json", authorization: `Bearer ${j.token}` }, body: JSON.stringify({ jsonrpc: "2.0", id: 1, method: "tools/call", params: { name: "get_menu", arguments: { restaurant_id: "r001" } } }) });
+  const pj = await plain.json();
+  check("plain JSON-RPC client (Accept: application/json only) works", plain.status === 200 && pj.result?.structuredContent?.restaurant?.restaurant_id === "R001");
+  const bad = await fetch(`${BASE}/api/eval/token`, { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ diet: "carnivore", city: "Bengaluru" }) });
+  check("eval token rejects an unknown diet", bad.status === 400);
+}
+{
+  const nv = await connect(await token({ diet: "nonveg", allergens: [], city: "Bengaluru" }));
+  const v = await call(nv, "search_restaurants", { veg: true, limit: 20 });
+  check("search veg:true alias returns only veg dishes", v.data.applied_constraints.diet === "veg" && v.data.results.every((r) => r.top_dishes.every((d) => d.veg_type === "veg")));
+  const delhi = await connect(await token({ diet: "nonveg", allergens: [], city: "Delhi" }));
+  const nb = await call(delhi, "search_restaurants", { query: "chicken biryani" });
+  check("partial match is flagged (no chicken biryani in Delhi)", nb.data.no_exact_match === true && nb.data.match_quality === "partial" && nb.data.results.every((r) => r.matched_by === "partial_dish_name"), nb.data.results.slice(0, 2).map((r) => r.top_dishes[0].name).join(", "));
+  const none = await call(nv, "search_restaurants", { query: "Spice House 7" });
+  check("no match at all: closest safe alternatives offered", none.data.match_quality === "none" && none.data.closest_alternatives.length > 0, none.data.closest_alternatives?.map((r) => r.name).join(", "));
+  const named = await call(nv, "search_restaurants", { query: "Dosa Junction 7" });
+  check("restaurant named exactly comes first", named.data.results[0]?.restaurant_id === "R007" && named.data.results[0].matched_by === "restaurant_name");
+  await nv.close();
+  await delhi.close();
+}
 
 // 6. injection
 const inj = await call(veg, "get_menu", { restaurant_id: "R007" });

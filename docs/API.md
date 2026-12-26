@@ -9,7 +9,7 @@ Auth: `Authorization: Bearer <token>`. The same token works for `/api/*` and for
 
 | Method | Path | Body | Returns |
 |---|---|---|---|
-| POST | `/api/eval/token` | `{"diet": "veg"\|"jain"\|"eggetarian"\|"nonveg", "allergens": [...], "city": "...", "budget": 500}` | `201 {"token", "user"}`: a fresh user with that profile |
+| POST | `/api/eval/token` | `{"diet": "veg"\|"jain"\|"eggetarian"\|"nonveg", "allergens": [...], "city": "...", "budget": 500}` | `200 {"token", "user"}`: a fresh user with that profile |
 | POST | `/api/auth/signup` | `{email, password (8+), name, diet, allergens, budget, city, address_line, lat?, lng?}` | `201 {token, user}` |
 | POST | `/api/auth/login` | `{email, password}` | `{token, user}` |
 | POST | `/api/auth/logout` | – | `{ok: true}` |
