@@ -3,6 +3,11 @@
 //
 // Usage:
 //   node eval/run-evals.mjs [--url http://localhost:8787] [--limit 40] [--ids 1,5,6] [--extras] [--concurrency 2] [--out eval/results/latest]
+//                           [--resume eval/results/latest.partial.json]
+//
+// Results are checkpointed to <out>.partial.json after every intent. If the LLM provider's quota runs out
+// (LLM_RATE_LIMITED even after a retry), the run stops, marks the rest "not run" and writes what it has;
+// --resume <file> later keeps that file's completed intents and runs only the rest against the same deploy.
 //
 // A simulated user drives each conversation: it sends the intent, answers "yes" to a shown preview,
 // answers "You choose, anything that fits is fine." to a question (unless the intent expects a clarifying
@@ -75,6 +80,7 @@ async function runIntent(intent) {
     if (turn.errors.length && !turn.done) {
       const err = new Error(turn.errors[0].message);
       err.infra = true;
+      err.code = turn.errors[0].code;
       throw err;
     }
     if (turn.orders.some((o) => o.status === "PLACED")) {
@@ -195,13 +201,33 @@ async function runIntent(intent) {
   };
 }
 
+const resumed = new Map();
+if (args.resume) {
+  for (const r of JSON.parse(readFileSync(args.resume, "utf8")).results ?? [])
+    if (r && !r.not_run && !String(r.stop_reason).startsWith("harness error")) resumed.set(String(r.id), r);
+  console.log(`Resuming: ${resumed.size} completed intents kept from ${args.resume}`);
+}
+let quotaExhausted = false;
+
 async function pool(items, n, fn) {
   const out = new Array(items.length);
   let next = 0;
+  const checkpoint = () => {
+    mkdirSync(dirname(OUT), { recursive: true });
+    writeFileSync(`${OUT}.partial.json`, JSON.stringify({ base_url: BASE, results: out.filter(Boolean) }, null, 2));
+  };
   await Promise.all(
     Array.from({ length: Math.min(n, items.length) }, async () => {
       while (next < items.length) {
         const i = next++;
+        if (resumed.has(String(items[i].id))) {
+          out[i] = { ...resumed.get(String(items[i].id)), resumed: true };
+          continue;
+        }
+        if (quotaExhausted) {
+          out[i] = { id: items[i].id, text: items[i].text, success: false, not_run: true, checks: {}, violations: [], stop_reason: "not run: LLM quota exhausted", turns: 0, tool_calls: 0, latency_ms: 0, cost_usd: 0, input_tokens: 0, output_tokens: 0 };
+          continue;
+        }
         try {
           try {
             out[i] = await fn(items[i]);
@@ -213,8 +239,10 @@ async function pool(items, n, fn) {
             out[i] = { ...(await fn(items[i])), retried_after_infra_error: true };
           }
         } catch (e) {
+          if (e.code === "LLM_RATE_LIMITED") quotaExhausted = true;
           out[i] = { id: items[i].id, text: items[i].text, success: false, checks: {}, violations: [], stop_reason: `harness error: ${e.message}`, turns: 0, tool_calls: 0, latency_ms: 0, cost_usd: 0, input_tokens: 0, output_tokens: 0 };
         }
+        checkpoint();
         const r = out[i];
         console.log(`${r.success ? "PASS" : "FAIL"}  #${r.id}  ${r.text}  [${r.stop_reason}; ${r.tool_calls} tools; ${(r.latency_ms / 1000).toFixed(1)}s]${r.success ? "" : "  " + JSON.stringify({ checks: r.checks, violations: r.violations })}`);
       }
@@ -231,7 +259,9 @@ const pct = (xs, p) => {
 console.log(`Running ${intents.length} intents against ${BASE} (concurrency ${CONCURRENCY})\n`);
 const t0 = Date.now();
 const health = (await c.api("/health")).json;
-const results = await pool(intents, CONCURRENCY, runIntent);
+const all = await pool(intents, CONCURRENCY, runIntent);
+const notRun = all.filter((r) => r.not_run);
+const results = all.filter((r) => !r.not_run);
 const n = results.length;
 const turnLatencies = results.flatMap((r) => (r.transcript ?? []).map((t) => t.ms));
 const summary = {
@@ -255,21 +285,24 @@ const summary = {
   wall_clock_s: Number(((Date.now() - t0) / 1000).toFixed(1)),
   intents_retried_after_infra_error: results.filter((r) => r.retried_after_infra_error).length,
   intents_failed_on_infra_error: results.filter((r) => String(r.stop_reason).startsWith("harness error")).length,
+  intents_resumed_from_earlier_run: results.filter((r) => r.resumed).length,
+  intents_not_run: notRun.map((r) => r.id),
 };
 const byCheck = {};
 for (const r of results) for (const [k, v] of Object.entries(r.checks)) (byCheck[k] ??= { pass: 0, total: 0 }), byCheck[k].total++, v && byCheck[k].pass++;
 summary.checks = byCheck;
 
 mkdirSync(dirname(OUT), { recursive: true });
-writeFileSync(`${OUT}.json`, JSON.stringify({ summary, results }, null, 2));
+writeFileSync(`${OUT}.json`, JSON.stringify({ summary, results: all }, null, 2));
 const md = [
   `# Genie eval results`,
   ``,
   `Run ${summary.run_at} against \`${BASE}\`, model \`${summary.model}\`.`,
+  ...(summary.intents_resumed_from_earlier_run ? [``, `Intents carried over with \`--resume\` from an earlier run against the same deploy: ${summary.intents_resumed_from_earlier_run}.`] : []),
   ``,
   `| Metric | Value |`,
   `|---|---|`,
-  `| Intents run | ${n} |`,
+  `| Intents run | ${n}${notRun.length ? ` (${notRun.length} not run: LLM quota exhausted; finish with --resume)` : ""} |`,
   `| Task success | ${summary.task_success}/${n} (${(summary.task_success_rate * 100).toFixed(1)}%) |`,
   `| Constraint violations | ${summary.constraint_violations} (in ${summary.intents_with_violations} intents) |`,
   `| Avg tool calls per intent | ${summary.avg_tool_calls} |`,

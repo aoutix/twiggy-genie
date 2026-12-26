@@ -1,5 +1,6 @@
 // Minimal Gemini REST client: streaming generateContent with function calling.
 import type { Env } from "../types";
+import { AppError } from "../util";
 
 export interface GeminiPart {
   text?: string;
@@ -58,7 +59,7 @@ export async function* streamGenerate(
   req: { system: string; contents: GeminiContent[]; tools: FunctionDeclaration[]; chain?: string[]; toolMode?: "AUTO" | "NONE" },
   signal?: AbortSignal,
 ): AsyncGenerator<StreamEvent> {
-  if (!env.GEMINI_API_KEY) throw new Error("GEMINI_API_KEY is not configured on the server.");
+  if (!env.GEMINI_API_KEY) throw new AppError("LLM_NOT_CONFIGURED", "Genie has no language model configured on this server. Search, cart, orders and the MCP server still work.", 503);
   const chain = req.chain?.length ? req.chain : modelChain(env);
   const makeBody = (model: string) => JSON.stringify({
     systemInstruction: { parts: [{ text: req.system }] },
@@ -73,6 +74,7 @@ export async function* streamGenerate(
   let model = chain[0];
   let live = [...chain];
   let lastError = "";
+  let rateLimited = false;
   const deadline = Date.now() + 100_000;
   const FIRST_BYTE_MS = 30_000;
   const IDLE_MS = 20_000;
@@ -97,7 +99,9 @@ export async function* streamGenerate(
         });
         if (!res.ok) {
           const text = await res.text();
-          lastError = `Gemini ${res.status} (${m}): ${text.slice(0, 240)}`;
+          const quotaId = /"quotaId":\s*"([^"]+)"/.exec(text)?.[1];
+          lastError = `Gemini ${res.status} (${m})${quotaId ? ` [${quotaId}]` : ""}: ${text.slice(0, 240)}`;
+          if (res.status === 429) rateLimited = true;
           if (![429, 500, 502, 503, 504].includes(res.status)) throw Object.assign(new Error(lastError), { fatal: true });
           if (res.status === 429) {
             if (/PerDay/i.test(text)) live = live.filter((x) => x !== m);
@@ -148,7 +152,10 @@ export async function* streamGenerate(
       } catch (e: any) {
         if (e?.fatal || signal?.aborted) throw e;
         lastError = `Gemini stream failed (${m}): ${e?.name === "AbortError" ? "timed out" : e?.message ?? e}`;
-        if (yielded) throw new Error(lastError);
+        if (yielded) {
+          console.error(lastError);
+          throw new AppError("LLM_INTERRUPTED", "Genie's reply was cut off by the language model. Please send your message again.", 503);
+        }
       } finally {
         clearTimeout(timer);
         signal?.removeEventListener("abort", onAbort);
@@ -157,7 +164,10 @@ export async function* streamGenerate(
     if (Date.now() + waitMs > deadline) break;
     await new Promise((r) => setTimeout(r, waitMs));
   }
-  throw new Error(`${lastError || "Gemini unavailable"} (after retries)`);
+  console.error(`${lastError || "Gemini unavailable"} (after retries)`);
+  if (rateLimited)
+    throw new AppError("LLM_RATE_LIMITED", "Genie's language model is at its usage limit right now. Please try again later. Search, cart, orders and the MCP server still work.", 503);
+  throw new AppError("LLM_UNAVAILABLE", "Genie's language model is not responding right now. Please try again in a minute.", 503);
 }
 
 /** Streaming splits text into many parts; merge adjacent plain-text parts (signatures are kept on their own part). */

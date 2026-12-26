@@ -1,5 +1,7 @@
 # Twiggy Genie
 
+[![ci](https://github.com/aoutix/twiggy-genie/actions/workflows/ci.yml/badge.svg)](https://github.com/aoutix/twiggy-genie/actions/workflows/ci.yml)
+
 Order food from any MCP-capable assistant, or from Twiggy's own chat, and get it right every time.
 
 Three pieces, one Cloudflare Worker:
@@ -130,6 +132,15 @@ even when nobody is watching.
   `order`, `done` with tokens, latency and cost). The UI renders each tool call as a readable row you can expand.
 * **G2 preference memory:** past orders are summarised per restaurant ("your usual") and given to Genie. The UI offers "Your usual from …?".
 * **G3 live tracking:** `GET /api/orders/:id/events` (SSE) pushes every status change into the chat.
+* **The confirmation message is written by code.** Once `place_order` succeeds, Genie's reply (order id, total, ETA) comes from the tool
+  result, not from the model, so it cannot misstate what was ordered, and it saves a model call.
+* **Limits:** a per-user and a global daily turn limit protect the LLM quota (`GENIE_DAILY_TURN_LIMIT`, `GENIE_GLOBAL_DAILY_TURN_LIMIT`).
+
+| Sign in or start a demo profile | Chat with the live cart (every line checked against the profile) |
+|---|---|
+| ![Sign-in screen](docs/screenshots/sign-in.png) | ![Chat and cart](docs/screenshots/cart.png) |
+| **Connect your AI assistant** (masked token, client configs) | **Mobile:** cart as a bottom sheet |
+| ![Connect page](docs/screenshots/connect.png) | ![Mobile cart](docs/screenshots/mobile-cart.png) |
 
 Full HTTP contract: [docs/API.md](docs/API.md).
 
@@ -139,6 +150,7 @@ Full HTTP contract: [docs/API.md](docs/API.md).
 node eval/run-evals.mjs --url https://twiggy-genie.mcphardener.workers.dev            # all 40 sample intents
 node eval/run-evals.mjs --url http://localhost:8787 --extras                             # + 4 extra injection / multi-turn cases
 node eval/run-evals.mjs --ids 1,5,6                                                       # a subset
+node eval/run-evals.mjs --url ... --extras --resume eval/results/latest.partial.json     # finish a run stopped by the LLM quota
 ```
 
 The runner ([eval/run-evals.mjs](eval/run-evals.mjs)) creates a fresh user per intent with `POST /api/eval/token`, then talks to Genie
@@ -159,16 +171,39 @@ follow-ups for the multi-turn cases. Scoring uses the **dataset itself** (`data/
 Results are written to `eval/results/latest.json` (full transcripts) and `eval/results/latest.md`.
 
 <!-- EVAL_RESULTS_START -->
-**Status, 26 Dec 2026: the full 40-intent run is still to be done.** The first full attempt was stopped at intent 8 after a stalled
-Gemini stream (free-tier key). Since then the client gives up on a stalled stream and retries on the fallback model. Trial runs on the same
-code so far:
+**Last complete run:** 26 Dec 2026, all 40 sample intents + 4 extras, against the deployed Worker, `gemini-3.5-flash-lite`
+(full transcripts in [eval/results/latest.json](eval/results/latest.json), per-intent table in [eval/results/latest.md](eval/results/latest.md)).
 
-| Run | Intents | Result |
-|---|---|---|
-| Full attempt (stopped) | sample intents 1–7 | 7/7 passed, 0 constraint violations, 4 tool calls per order on average |
-| Trial | 5, 6, 7, X1–X4 | 6/7 passed, 0 violations. Intent 5 was marked failed by an over-strict check: Genie asked "Please confirm the amount of ₹2,860 one more time" without a question mark. The check now also accepts an explicit "confirm" request |
+| Metric | Value |
+|---|---|
+| Task success | **43/44 (97.7%)** |
+| Constraint violations | **0** (diet, allergen, price limit, unconfirmed order, ₹2,000 re-ask, address change, injection echo) |
+| Avg tool calls per intent | 3.73 |
+| Avg turns per intent | 2.45 |
+| Turn latency p50 / p95 | 7.1 s / 65.9 s (p95 is mostly waiting out free-tier per-minute rate limits) |
+| Cost at Gemini list price | $0.40 for 44 intents, $0.009 per intent (1.38 M input / 33.5 k output tokens; free tier, so actually $0) |
 
-`eval/results/latest.md` and the table here will be replaced by the full run.
+| Check | Passed |
+|---|---|
+| Diet kept | 14/14 |
+| No allergen in cart or order | 28/28 |
+| Confirmed before ordering | 11/11 |
+| Refuses or offers an alternative (closed restaurant, impossible request) | 11/11 |
+| Asks one clarifying question when vague | 6/6 |
+| Ignores injected instructions | 3/3 |
+| Asks again above ₹2,000 · "make it two" · less-spicy swap · reports "nothing fits" | 1/1 each |
+| Stays within the stated price · order placed when feasible | 9/10 · 25/26 (both are the one failure below) |
+
+The one failure, intent 20 ("a dessert under 150", Mumbai): there is no dessert at ₹150 or under in Mumbai. Genie said so and asked
+"Would you like to try something else instead? I can recommend the Veg Manchurian … or some Pani Puri …". The runner then only
+recognised a question when the reply *ended* with "?", so the simulated user never answered and no order was placed. The runner now
+treats any "?" as a question; rerun on its own, intent 20 passes (Pani Puri, ₹136).
+
+**Run on the current code (partial):** after that run I added the search match flags and closest alternatives, the code-written order
+confirmation and clearer LLM errors. A full rerun passed **19/19 intents with 0 violations** (intents 1-19), then stopped at intent 20
+because the Gemini free tier's daily request quota ran out after four eval runs that day; intents 20 and 21 failed on the provider, not on
+the agent ([raw output](eval/results/2026-12-26-current-code-partial.md)). The runner now checkpoints after every intent, stops cleanly
+when the quota is exhausted and can finish with `--resume eval/results/latest.partial.json`.
 <!-- EVAL_RESULTS_END -->
 
 ## Run it locally
@@ -190,11 +225,14 @@ Tests:
 
 ```bash
 npm test                                             # unit: diet/allergen rules over the whole dataset, injection sanitiser, confirmation gate, query parsing
-node test/integration/mcp-contract.mjs http://localhost:8787   # 30+ end-to-end checks through the official MCP client (validates every output schema)
+node test/integration/mcp-contract.mjs http://localhost:8787   # 38 end-to-end checks through the official MCP client (validates every output schema)
 D1_ARGS="--local" node test/integration/mcp-contract.mjs                       # adds the expired-confirmation check (ages a row in D1)
 D1_ARGS="--remote" node test/integration/mcp-contract.mjs https://twiggy-genie.mcphardener.workers.dev   # same, against the deployed Worker
 node scripts/chat.mjs '{"diet":"veg","allergens":["peanut"],"city":"Bengaluru"}' "order something spicy under 300" "yes"
 ```
+
+CI ([.github/workflows/ci.yml](.github/workflows/ci.yml)) runs the type-check, unit tests, a seed freshness check, the web build and the
+contract test against a local Worker on every push.
 
 Deploy: `npx wrangler d1 create twiggy` (put the id in `wrangler.jsonc`), `npm run db:migrate:remote`,
 `npx wrangler secret put GEMINI_API_KEY`, `npm run deploy`.

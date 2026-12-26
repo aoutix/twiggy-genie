@@ -67,7 +67,7 @@ Read it with `fetch` + a stream reader (EventSource cannot send the Authorizatio
 | `preview` | Preview: show a confirmation card ("Reply yes to confirm") |
 | `order` | Order: show an order card and start tracking it via `/api/orders/:id/events` |
 | `done` | `{conversation_id, model, tool_calls, steps, latency_ms, usage: {input_tokens, output_tokens}, cost_usd, awaiting_confirmation}` |
-| `error` | `{message, code?}` |
+| `error` | `{message, code?}`. Codes: `RATE_LIMITED` (Genie's daily turn limits), `LLM_RATE_LIMITED` (the model provider's quota), `LLM_UNAVAILABLE`, `LLM_INTERRUPTED`, `LLM_NOT_CONFIGURED`. When the model fails part-way, everything the turn already did (cart changes, a preview, a stated price limit) is saved with the conversation, so the next message continues from there |
 
 Text can arrive both before and after tool calls in one turn (the model may speak, call tools, then speak again).
 

@@ -6,3 +6,4 @@ web/node_modules/
 web/dist/
 eval/results/*.raw.json
 .DS_Store
+eval/results/*.partial.json

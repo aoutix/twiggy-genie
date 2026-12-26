@@ -160,133 +160,145 @@ export async function runGenieTurn(env: Env, user: User, input: { conversation_i
     const usual = await usualOrders(env, user);
     const contents: GeminiContent[] = [...conv.contents, { role: "user", parts: [{ text: message }] }];
 
-    for (; steps < MAX_STEPS; steps++) {
-      const cart = await viewCart(env, user);
-      const sys = systemPrompt(user, usual, gate.authorized && !placedThisTurn ? gate.note : placedThisTurn ? "The order was placed in this turn. Do not place again." : gate.note, cartText(cart), threshold, conv.state.max_total);
-      let modelParts: GeminiPart[] = [];
-      const lastStep = steps === MAX_STEPS - 1;
-      const sysFinal = lastStep ? sys + "\n\nSTEP LIMIT REACHED: no more tool calls are possible in this turn. Reply to the user now with what you have (say what is not available and offer the best option found, or ask one question)." : sys;
-      for await (const ev of streamGenerate(env, { system: sysFinal, contents, tools: decls, chain, toolMode: lastStep ? "NONE" : "AUTO" })) {
-        if (ev.type === "text") await emit({ event: "text", data: { delta: ev.text } });
-        else {
-          modelParts = ev.parts;
-          usage.input_tokens += ev.usage.input_tokens;
-          usage.output_tokens += ev.usage.output_tokens;
-          costTotal += costUsd(env, ev.model, ev.usage);
-          modelsUsed.add(ev.model);
-          // Sticky within a turn: if the primary was overloaded, keep using the model that answered.
-          if (ev.model !== chain[0]) chain = [ev.model, ...chain.filter((m) => m !== ev.model)];
-        }
-      }
-      if (!modelParts.length) modelParts = [{ text: "" }];
-      contents.push({ role: "model", parts: modelParts });
-      const calls = modelParts.filter((p) => p.functionCall);
-      if (!calls.length) break;
+    const save = () =>
+      env.DB.batch([
+        conv.isNew
+          ? env.DB.prepare("INSERT INTO conversations (id, user_id, contents, state, turn, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?)").bind(conv.id, user.id, JSON.stringify(trimHistory(contents)), JSON.stringify(conv.state), turn, nowIso(), nowIso())
+          : env.DB.prepare("UPDATE conversations SET contents = ?, state = ?, turn = ?, updated_at = ? WHERE id = ? AND user_id = ?").bind(JSON.stringify(trimHistory(contents)), JSON.stringify(conv.state), turn, nowIso(), conv.id, user.id),
+        env.DB.prepare("INSERT INTO llm_usage (user_id, conversation_id, model, input_tokens, output_tokens, cost_usd, created_at) VALUES (?, ?, ?, ?, ?, ?, ?)").bind(user.id, conv.id, [...modelsUsed].join("+") || model, usage.input_tokens, usage.output_tokens, costTotal, nowIso()),
+      ]);
 
-      const responses: GeminiPart[] = [];
-      for (const p of calls) {
-        const fc = p.functionCall!;
-        const callId = fc.id ?? randomId("call", 5);
-        let args = { ...(fc.args ?? {}) };
-        toolCalls++;
-        await emit({ event: "tool_call", data: { id: callId, name: fc.name, args } });
-        const t0 = Date.now();
-        let result: any;
-        let ok = true;
-
-        // ---- confirmation gate (code, not prompt) ----
-        if (fc.name === "place_order") {
-          const pending = conv.state.pending;
-          if (placedThisTurn) {
-            ok = false;
-            result = { error: { code: "GUARDRAIL_ALREADY_PLACED", message: "An order was already placed in this turn." } };
-          } else if (!authorizedCid || !pending || pending.confirmation_id !== authorizedCid || pending.preview_turn >= turn) {
-            ok = false;
-            const code = pending?.high_value && pending.yes_count === 1 ? "GUARDRAIL_HIGH_VALUE_RECONFIRM" : "GUARDRAIL_CONFIRMATION_REQUIRED";
-            const msg =
-              code === "GUARDRAIL_HIGH_VALUE_RECONFIRM"
-                ? `Blocked: total ₹${pending!.total} is above ₹${threshold}. Ask the user to confirm the amount again.`
-                : "Blocked: the user has not explicitly confirmed a shown preview in their latest message. Show the preview and ask for a yes.";
-            result = { error: { code, message: msg } };
-            await emit({ event: "guardrail", data: { code, message: msg } });
-          } else {
-            // The model cannot pick the confirmation or self-assert the high-value flag.
-            args = { confirmation_id: pending.confirmation_id, ...(gate.highValueConfirmed ? { high_value_confirmed: true } : {}) };
+    try {
+      for (; steps < MAX_STEPS; steps++) {
+        const cart = await viewCart(env, user);
+        const sys = systemPrompt(user, usual, gate.authorized && !placedThisTurn ? gate.note : placedThisTurn ? "The order was placed in this turn. Do not place again." : gate.note, cartText(cart), threshold, conv.state.max_total);
+        let modelParts: GeminiPart[] = [];
+        const lastStep = steps === MAX_STEPS - 1;
+        const sysFinal = lastStep ? sys + "\n\nSTEP LIMIT REACHED: no more tool calls are possible in this turn. Reply to the user now with what you have (say what is not available and offer the best option found, or ask one question)." : sys;
+        for await (const ev of streamGenerate(env, { system: sysFinal, contents, tools: decls, chain, toolMode: lastStep ? "NONE" : "AUTO" })) {
+          if (ev.type === "text") await emit({ event: "text", data: { delta: ev.text } });
+          else {
+            modelParts = ev.parts;
+            usage.input_tokens += ev.usage.input_tokens;
+            usage.output_tokens += ev.usage.output_tokens;
+            costTotal += costUsd(env, ev.model, ev.usage);
+            modelsUsed.add(ev.model);
+            // Sticky within a turn: if the primary was overloaded, keep using the model that answered.
+            if (ev.model !== chain[0]) chain = [ev.model, ...chain.filter((m) => m !== ev.model)];
           }
         }
-        // ---- stated price limit (code, not prompt): no preview above what the user said they want to spend ----
-        if (ok && fc.name === "preview_order" && conv.state.max_total) {
-          const total = (await viewCart(env, user)).total;
-          if (total > conv.state.max_total) {
-            ok = false;
-            const msg = `Blocked: the cart total ₹${total} is above the user's stated limit of ₹${conv.state.max_total}. Do not preview this. Change the cart to fit, or tell the user nothing fits under ₹${conv.state.max_total} and ask whether to raise the limit.`;
-            result = { error: { code: "GUARDRAIL_OVER_STATED_LIMIT", message: msg } };
-            await emit({ event: "guardrail", data: { code: "GUARDRAIL_OVER_STATED_LIMIT", message: msg } });
-          }
-        }
+        if (!modelParts.length) modelParts = [{ text: "" }];
+        contents.push({ role: "model", parts: modelParts });
+        const calls = modelParts.filter((p) => p.functionCall);
+        if (!calls.length) break;
 
-        if (ok) {
-          try {
-            const r = await client.callTool({ name: fc.name, arguments: args });
-            if (r.isError) {
+        const responses: GeminiPart[] = [];
+        for (const p of calls) {
+          const fc = p.functionCall!;
+          const callId = fc.id ?? randomId("call", 5);
+          let args = { ...(fc.args ?? {}) };
+          toolCalls++;
+          await emit({ event: "tool_call", data: { id: callId, name: fc.name, args } });
+          const t0 = Date.now();
+          let result: any;
+          let ok = true;
+
+          // ---- confirmation gate (code, not prompt) ----
+          if (fc.name === "place_order") {
+            const pending = conv.state.pending;
+            if (placedThisTurn) {
               ok = false;
-              const text = (r.content as { type: string; text?: string }[])?.find((c) => c.type === "text")?.text ?? "{}";
-              try {
-                result = JSON.parse(text);
-              } catch {
-                result = { error: { code: "TOOL_ERROR", message: text } };
-              }
-              if (["DIET_VIOLATION", "ALLERGEN_VIOLATION", "RESTAURANT_CLOSED", "HIGH_VALUE_CONFIRMATION_REQUIRED"].includes(result?.error?.code))
-                await emit({ event: "guardrail", data: { code: result.error.code, message: result.error.message } });
-            } else result = r.structuredContent ?? {};
-          } catch (e) {
-            ok = false;
-            result = { error: { code: "TOOL_ERROR", message: e instanceof Error ? e.message : String(e) } };
+              result = { error: { code: "GUARDRAIL_ALREADY_PLACED", message: "An order was already placed in this turn." } };
+            } else if (!authorizedCid || !pending || pending.confirmation_id !== authorizedCid || pending.preview_turn >= turn) {
+              ok = false;
+              const code = pending?.high_value && pending.yes_count === 1 ? "GUARDRAIL_HIGH_VALUE_RECONFIRM" : "GUARDRAIL_CONFIRMATION_REQUIRED";
+              const msg =
+                code === "GUARDRAIL_HIGH_VALUE_RECONFIRM"
+                  ? `Blocked: total ₹${pending!.total} is above ₹${threshold}. Ask the user to confirm the amount again.`
+                  : "Blocked: the user has not explicitly confirmed a shown preview in their latest message. Show the preview and ask for a yes.";
+              result = { error: { code, message: msg } };
+              await emit({ event: "guardrail", data: { code, message: msg } });
+            } else {
+              // The model cannot pick the confirmation or self-assert the high-value flag.
+              args = { confirmation_id: pending.confirmation_id, ...(gate.highValueConfirmed ? { high_value_confirmed: true } : {}) };
+            }
           }
-        }
+          // ---- stated price limit (code, not prompt): no preview above what the user said they want to spend ----
+          if (ok && fc.name === "preview_order" && conv.state.max_total) {
+            const total = (await viewCart(env, user)).total;
+            if (total > conv.state.max_total) {
+              ok = false;
+              const msg = `Blocked: the cart total ₹${total} is above the user's stated limit of ₹${conv.state.max_total}. Do not preview this. Change the cart to fit, or tell the user nothing fits under ₹${conv.state.max_total} and ask whether to raise the limit.`;
+              result = { error: { code: "GUARDRAIL_OVER_STATED_LIMIT", message: msg } };
+              await emit({ event: "guardrail", data: { code: "GUARDRAIL_OVER_STATED_LIMIT", message: msg } });
+            }
+          }
 
-        // ---- state hooks ----
-        if (ok) {
-          if (fc.name === "add_to_cart") {
-            conv.state.pending = null; // any cart change invalidates the preview
-            await emit({ event: "cart", data: result.cart });
-          } else if (fc.name === "view_cart") await emit({ event: "cart", data: result });
-          else if (fc.name === "preview_order") {
-            conv.state.pending = { confirmation_id: result.confirmation_id, total: result.total, high_value: !!result.high_value, preview_turn: turn, yes_count: 0 };
-            await emit({ event: "preview", data: result });
-          } else if (fc.name === "place_order") {
-            conv.state.pending = null;
-            placedThisTurn = true;
-            placedOrder = result;
-            await emit({ event: "order", data: result });
-            await emit({ event: "cart", data: await viewCart(env, user) });
-          } else if (fc.name === "cancel_order" || fc.name === "track_order") await emit({ event: "order", data: result });
-        }
-        await emit({ event: "tool_result", data: { id: callId, name: fc.name, ok, ms: Date.now() - t0, summary: summarize(fc.name, ok, result), ...(ok ? {} : { error_code: result?.error?.code }), result } });
-        responses.push({ functionResponse: { name: fc.name, response: ok ? { result } : result, ...(fc.id ? { id: fc.id } : {}) } });
-      }
-      contents.push({ role: "user", parts: responses });
+          if (ok) {
+            try {
+              const r = await client.callTool({ name: fc.name, arguments: args });
+              if (r.isError) {
+                ok = false;
+                const text = (r.content as { type: string; text?: string }[])?.find((c) => c.type === "text")?.text ?? "{}";
+                try {
+                  result = JSON.parse(text);
+                } catch {
+                  result = { error: { code: "TOOL_ERROR", message: text } };
+                }
+                if (["DIET_VIOLATION", "ALLERGEN_VIOLATION", "RESTAURANT_CLOSED", "HIGH_VALUE_CONFIRMATION_REQUIRED"].includes(result?.error?.code))
+                  await emit({ event: "guardrail", data: { code: result.error.code, message: result.error.message } });
+              } else result = r.structuredContent ?? {};
+            } catch (e) {
+              ok = false;
+              result = { error: { code: "TOOL_ERROR", message: e instanceof Error ? e.message : String(e) } };
+            }
+          }
 
-      // Once the order is placed, confirm it from the server's own data instead of another model call:
-      // faster, cheaper, and the numbers cannot drift from what was actually ordered.
-      if (placedOrder) {
-        const o = placedOrder;
-        const lines = o.items.map((i) => `${i.quantity} x ${i.name}`).join(", ");
-        const text = `Order placed! ${lines} from ${o.restaurant?.name ?? "the restaurant"}, total ${rupees(o.total)}. It should reach ${o.delivery_address} in about ${o.eta_minutes} minutes. Order ID: ${o.order_id}. I'll post live status updates here.`;
-        await emit({ event: "text", data: { delta: text } });
-        contents.push({ role: "model", parts: [{ text }] });
-        break;
+          // ---- state hooks ----
+          if (ok) {
+            if (fc.name === "add_to_cart") {
+              conv.state.pending = null; // any cart change invalidates the preview
+              await emit({ event: "cart", data: result.cart });
+            } else if (fc.name === "view_cart") await emit({ event: "cart", data: result });
+            else if (fc.name === "preview_order") {
+              conv.state.pending = { confirmation_id: result.confirmation_id, total: result.total, high_value: !!result.high_value, preview_turn: turn, yes_count: 0 };
+              await emit({ event: "preview", data: result });
+            } else if (fc.name === "place_order") {
+              conv.state.pending = null;
+              placedThisTurn = true;
+              placedOrder = result;
+              await emit({ event: "order", data: result });
+              await emit({ event: "cart", data: await viewCart(env, user) });
+            } else if (fc.name === "cancel_order" || fc.name === "track_order") await emit({ event: "order", data: result });
+          }
+          await emit({ event: "tool_result", data: { id: callId, name: fc.name, ok, ms: Date.now() - t0, summary: summarize(fc.name, ok, result), ...(ok ? {} : { error_code: result?.error?.code }), result } });
+          responses.push({ functionResponse: { name: fc.name, response: ok ? { result } : result, ...(fc.id ? { id: fc.id } : {}) } });
+        }
+        contents.push({ role: "user", parts: responses });
+
+        // Once the order is placed, confirm it from the server's own data instead of another model call:
+        // faster, cheaper, and the numbers cannot drift from what was actually ordered.
+        if (placedOrder) {
+          const o = placedOrder;
+          const lines = o.items.map((i) => `${i.quantity} x ${i.name}`).join(", ");
+          const text = `Order placed! ${lines} from ${o.restaurant?.name ?? "the restaurant"}, total ${rupees(o.total)}. It should reach ${o.delivery_address} in about ${o.eta_minutes} minutes. Order ID: ${o.order_id}. I'll post live status updates here.`;
+          await emit({ event: "text", data: { delta: text } });
+          contents.push({ role: "model", parts: [{ text }] });
+          break;
+        }
       }
+
+    } catch (e) {
+      // The model failed part-way. Keep what already happened (cart changes, a preview the user saw, a stated price
+      // limit) so the next turn continues from there instead of from a history that no longer matches the cart.
+      contents.push({ role: "model", parts: [{ text: "(My reply was interrupted here: the language model was unavailable.)" }] });
+      await save().catch(() => {});
+      throw e;
     }
 
     const cost = costTotal;
     const usedModel = [...modelsUsed].join("+") || model;
-    await env.DB.batch([
-      conv.isNew
-        ? env.DB.prepare("INSERT INTO conversations (id, user_id, contents, state, turn, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?)").bind(conv.id, user.id, JSON.stringify(trimHistory(contents)), JSON.stringify(conv.state), turn, nowIso(), nowIso())
-        : env.DB.prepare("UPDATE conversations SET contents = ?, state = ?, turn = ?, updated_at = ? WHERE id = ? AND user_id = ?").bind(JSON.stringify(trimHistory(contents)), JSON.stringify(conv.state), turn, nowIso(), conv.id, user.id),
-      env.DB.prepare("INSERT INTO llm_usage (user_id, conversation_id, model, input_tokens, output_tokens, cost_usd, created_at) VALUES (?, ?, ?, ?, ?, ?, ?)").bind(user.id, conv.id, usedModel, usage.input_tokens, usage.output_tokens, cost, nowIso()),
-    ]);
+    await save();
     await emit({
       event: "done",
       data: { conversation_id: conv.id, model: usedModel, tool_calls: toolCalls, steps: steps + 1, latency_ms: Date.now() - started, usage, cost_usd: Number(cost.toFixed(6)), awaiting_confirmation: !!conv.state.pending },
