@@ -187,6 +187,8 @@ export async function runGenieTurn(env: Env, user: User, input: { conversation_i
             if (ev.model !== chain[0]) chain = [ev.model, ...chain.filter((m) => m !== ev.model)];
           }
         }
+        // Tools are off on the last step; a function call that slips through anyway is never executed.
+        if (lastStep) modelParts = modelParts.filter((p) => !p.functionCall);
         if (!modelParts.length) modelParts = [{ text: "" }];
         contents.push({ role: "model", parts: modelParts });
         const calls = modelParts.filter((p) => p.functionCall);
@@ -281,10 +283,43 @@ export async function runGenieTurn(env: Env, user: User, input: { conversation_i
         if (placedOrder) {
           const o = placedOrder;
           const lines = o.items.map((i) => `${i.quantity} x ${i.name}`).join(", ");
-          const text = `Order placed! ${lines} from ${o.restaurant?.name ?? "the restaurant"}, total ${rupees(o.total)}. It should reach ${o.delivery_address} in about ${o.eta_minutes} minutes. Order ID: ${o.order_id}. I'll post live status updates here.`;
+          const text = `Order placed! ${lines} from ${o.restaurant?.name ?? "the restaurant"}, total ${rupees(o.total)}. Estimated delivery to ${o.delivery_address}: about ${o.eta_minutes} minutes (this demo's simulator runs faster, so it arrives within a few minutes). Order ID: ${o.order_id}. I'll post live status updates here.`;
           await emit({ event: "text", data: { delta: text } });
           contents.push({ role: "model", parts: [{ text }] });
           break;
+        }
+      }
+
+      // Every turn ends with a visible reply. If the model gave none, say what actually happened, from the cart itself.
+      const last = contents[contents.length - 1];
+      const lastText = last.role === "model" ? last.parts.filter((p) => p.text && !p.thought).map((p) => p.text).join("").trim() : "";
+      if (!lastText) {
+        const cart = await viewCart(env, user);
+        const text = cart.items.length
+          ? `Your cart has ${cart.items.map((i) => `${i.quantity} x ${i.name}`).join(", ")} from ${cart.restaurant?.name ?? "the restaurant"}, total ${rupees(cart.total)}. Shall I show you the order preview?`
+          : "I couldn't find a good match for that. What would you like instead: a dish, a cuisine or a price limit?";
+        await emit({ event: "text", data: { delta: text } });
+        if (last.role === "model") last.parts = [...last.parts.filter((p) => p.thought || p.thoughtSignature || p.functionCall), { text }];
+        else contents.push({ role: "model", parts: [{ text }] });
+      }
+
+      // The reply asks to place the order but the model never called preview_order: make the preview in code, so the
+      // user always sees the confirm card (and a confirmation id exists) before they answer. preview_order only reads.
+      const finalText = (contents[contents.length - 1].parts ?? []).filter((p) => p.text && !p.thought).map((p) => p.text).join("");
+      if (!placedOrder && !conv.state.pending && /\bplace (this|the|your) order\b/i.test(finalText)) {
+        const cart = await viewCart(env, user);
+        if (cart.items.length && !(conv.state.max_total && cart.total > conv.state.max_total)) {
+          const callId = randomId("call", 5);
+          const t0 = Date.now();
+          toolCalls++;
+          await emit({ event: "tool_call", data: { id: callId, name: "preview_order", args: {} } });
+          const r = await client.callTool({ name: "preview_order", arguments: {} });
+          const result: any = r.isError ? null : r.structuredContent;
+          if (result?.confirmation_id) {
+            conv.state.pending = { confirmation_id: result.confirmation_id, total: result.total, high_value: !!result.high_value, preview_turn: turn, yes_count: 0 };
+            await emit({ event: "preview", data: result });
+          }
+          await emit({ event: "tool_result", data: { id: callId, name: "preview_order", ok: !!result?.confirmation_id, ms: Date.now() - t0, summary: result ? summarize("preview_order", true, result) : "preview failed", result } });
         }
       }
 

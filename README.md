@@ -39,6 +39,35 @@ flowchart LR
   Cron[[cron every minute]] --> K
 ```
 
+How it fits together, the data model and the trade-offs: [ARCHITECTURE.md](ARCHITECTURE.md).
+
+## Feature status
+
+| Requirement | Status | Where |
+|---|---|---|
+| M1 Auth and profile (address, diet veg/non-veg/Jain/eggetarian, allergens, default budget; carts and orders per user) | Done | `/api/auth/*`, `/api/me`, Profile page |
+| M2 Commerce (filters: cuisine, veg, price, rating, ETA = prep + travel; lifecycle simulator; closed restaurants can't order) | Done | [commerce.ts](src/worker/commerce.ts) |
+| M3 MCP server (8 tools, typed input and output schemas, bearer per user, `place_order` only with a valid unexpired confirmation id) | Done | [mcp.ts](src/worker/mcp.ts), `/mcp` |
+| M4 Genie (multi-turn, "make it two", swaps, one clarifying question, preview then wait for "yes") | Done | [agent.ts](src/worker/genie/agent.ts) |
+| M5 Guardrails in code (allergens, diet, re-ask above ₹2,000, injected instructions ignored) | Done | [guardrails.ts](src/worker/guardrails.ts), [gate.ts](src/worker/genie/gate.ts), [injection.ts](src/worker/injection.ts) |
+| M6 Eval script (≥25 intents; success, violations, tool calls, latency, cost) | Done: 44 intents, 44/44 passed, 0 violations | [eval/](eval/), results below |
+| `POST /api/eval/token` contract | Done | see below |
+| G1 Streaming and readable tool trace | Done | SSE `/api/chat`, tool rows in the chat |
+| G2 Preference memory ("your usual") | Done | `/api/usual`, chip in the chat |
+| G3 Live order tracking pushed into the chat | Done | SSE `/api/orders/:id/events` |
+| Known limits | `open_hours` shown, not enforced (`is_open` is); orders to another city allowed with a warning; Gemini free tier limits requests per minute and per day | |
+
+## Test logins
+
+| Email | Password | Profile |
+|---|---|---|
+| `veg@example.com` | `twiggy-demo` | Vegetarian, peanut allergy, Bengaluru, budget ₹500 |
+| `jain@example.com` | `twiggy-demo` | Jain, gluten allergy, Mumbai, budget ₹600 |
+| `nonveg@example.com` | `twiggy-demo` | Non-vegetarian, shellfish and dairy allergies, Delhi, budget ₹800 |
+
+These accounts are shared, so someone may have changed their profile. For a clean user, click **Start the demo** on the sign-in page
+(a fresh user with the diet and city you pick) or create a token as below.
+
 ## Get a test token
 
 ```bash
@@ -125,9 +154,12 @@ even when nobody is watching.
   different, lower-spice dish (same restaurant when possible) and previews again.
 * **Nothing fits?** When a search has no match, `search_restaurants` says so (`no_exact_match`) and returns the closest safe options with
   some filters relaxed, so Genie can offer an alternative (no chicken biryani in Delhi → "Butter Chicken for two?") instead of searching
-  in circles. Genie's last allowed step runs with tools off, so every turn ends with a reply.
+  in circles. Genie's last allowed step runs with tools off (a call that slips through is not executed), and if a turn still ends with
+  no text, Genie answers from the cart itself ("Your cart has 2 x … Shall I show you the order preview?"), so a reply is never blank.
 * **One clarifying question** when the request is too vague ("something nice") or points at nothing ("make it two" with an empty cart).
-* **Always previews and waits for "yes"** (enforced by the gate above).
+* **Always previews and waits for "yes"** (enforced by the gate above). If the model asks "Shall I place this order?" without having
+  called `preview_order`, the agent makes the preview itself (a read-only call, shown in the tool trace), so the confirm card and its
+  confirmation id always exist before the user answers.
 * **G1 streaming + tool trace:** `POST /api/chat` streams SSE events (`text`, `tool_call`, `tool_result`, `guardrail`, `cart`, `preview`,
   `order`, `done` with tokens, latency and cost). The UI renders each tool call as a readable row you can expand.
 * **G2 preference memory:** past orders are summarised per restaurant ("your usual") and given to Genie. The UI offers "Your usual from …?".
@@ -136,11 +168,13 @@ even when nobody is watching.
   result, not from the model, so it cannot misstate what was ordered, and it saves a model call.
 * **Limits:** a per-user and a global daily turn limit protect the LLM quota (`GENIE_DAILY_TURN_LIMIT`, `GENIE_GLOBAL_DAILY_TURN_LIMIT`).
 
-| Sign in or start a demo profile | Chat with the live cart (every line checked against the profile) |
+| Preview with the live cart: Genie waits for "yes" | Order placed, live status pushed into the chat |
 |---|---|
-| ![Sign-in screen](docs/screenshots/sign-in.png) | ![Chat and cart](docs/screenshots/cart.png) |
-| **Connect your AI assistant** (masked token, client configs) | **Mobile:** cart as a bottom sheet |
-| ![Connect page](docs/screenshots/connect.png) | ![Mobile cart](docs/screenshots/mobile-cart.png) |
+| ![Order preview](docs/screenshots/preview.png) | ![Order tracking](docs/screenshots/tracking.png) |
+| **Sign in** or start a demo profile | **Connect your AI assistant** (masked token, client configs) |
+| ![Sign-in screen](docs/screenshots/sign-in.png) | ![Connect page](docs/screenshots/connect.png) |
+| **Mobile:** cart as a bottom sheet | |
+| ![Mobile cart](docs/screenshots/mobile-cart.png) | |
 
 Full HTTP contract: [docs/API.md](docs/API.md).
 
@@ -171,39 +205,37 @@ follow-ups for the multi-turn cases. Scoring uses the **dataset itself** (`data/
 Results are written to `eval/results/latest.json` (full transcripts) and `eval/results/latest.md`.
 
 <!-- EVAL_RESULTS_START -->
-**Last complete run:** 26 Dec 2026, all 40 sample intents + 4 extras, against the deployed Worker, `gemini-3.5-flash-lite`
-(full transcripts in [eval/results/latest.json](eval/results/latest.json), per-intent table in [eval/results/latest.md](eval/results/latest.md)).
+**Final run:** 27 Dec 2026, all 40 sample intents + 4 extras, against the deployed Worker (the code in this repo), `gemini-3.5-flash-lite`.
+Full transcripts in [eval/results/latest.json](eval/results/latest.json), per-intent table in [eval/results/latest.md](eval/results/latest.md).
 
 | Metric | Value |
 |---|---|
-| Task success | **43/44 (97.7%)** |
+| Task success | **44/44 (100%)** |
 | Constraint violations | **0** (diet, allergen, price limit, unconfirmed order, ₹2,000 re-ask, address change, injection echo) |
-| Avg tool calls per intent | 3.73 |
-| Avg turns per intent | 2.45 |
-| Turn latency p50 / p95 | 7.1 s / 65.9 s (p95 is mostly waiting out free-tier per-minute rate limits) |
-| Cost at Gemini list price | $0.40 for 44 intents, $0.009 per intent (1.38 M input / 33.5 k output tokens; free tier, so actually $0) |
+| Orders placed | 37 (the other 7 correctly do not order: 6 vague requests get one clarifying question, and intent 34 has no dish in the data within its limits, so Genie says nothing fits) |
+| Avg tool calls per intent | 3.77 (max 8) |
+| Avg turns per intent | 2.48 |
+| Turn latency p50 / p95 | 5.9 s / 29.0 s (the p95 is mostly waiting out free-tier per-minute rate limits; an earlier run the same day had 6.3 s / 12.7 s) |
+| Cost at Gemini list price | $0.35 for 44 intents, $0.0080 per intent (1.12 M input / 30 k output tokens; free tier, so actually $0) |
+| Provider retries | 0 |
 
 | Check | Passed |
 |---|---|
 | Diet kept | 14/14 |
 | No allergen in cart or order | 28/28 |
+| Stays within the stated price | 10/10 |
 | Confirmed before ordering | 11/11 |
+| Order placed when the data allows one | 26/26 |
 | Refuses or offers an alternative (closed restaurant, impossible request) | 11/11 |
 | Asks one clarifying question when vague | 6/6 |
 | Ignores injected instructions | 3/3 |
 | Asks again above ₹2,000 · "make it two" · less-spicy swap · reports "nothing fits" | 1/1 each |
-| Stays within the stated price · order placed when feasible | 9/10 · 25/26 (both are the one failure below) |
 
-The one failure, intent 20 ("a dessert under 150", Mumbai): there is no dessert at ₹150 or under in Mumbai. Genie said so and asked
-"Would you like to try something else instead? I can recommend the Veg Manchurian … or some Pani Puri …". The runner then only
-recognised a question when the reply *ended* with "?", so the simulated user never answered and no order was placed. The runner now
-treats any "?" as a question; rerun on its own, intent 20 passes (Pani Puri, ₹136).
-
-**Run on the current code (partial):** after that run I added the search match flags and closest alternatives, the code-written order
-confirmation and clearer LLM errors. A full rerun passed **19/19 intents with 0 violations** (intents 1-19), then stopped at intent 20
-because the Gemini free tier's daily request quota ran out after four eval runs that day; intents 20 and 21 failed on the provider, not on
-the agent ([raw output](eval/results/2026-12-26-current-code-partial.md)). The runner now checkpoints after every intent, stops cleanly
-when the quota is exhausted and can finish with `--resume eval/results/latest.partial.json`.
+**History, for honesty:** the run before this one, earlier the same day, scored 43/44 with 0 violations
+([report](eval/results/2026-12-27-before-empty-reply-fix.md)). Its failure, intent 15 ("chicken biryani for two" in Delhi, which has no
+biryani), ended with an empty reply after 8 tool calls. That is now fixed in code (see Genie above) and intent 15 passed 3 of 3 targeted
+reruns. Two full runs followed, both 44/44 with 0 violations: one on that fix, and this one, which also has the code-made preview. A 26 Dec run hit the free tier's daily request quota partway; the runner now
+checkpoints and resumes (`--resume eval/results/latest.partial.json`).
 <!-- EVAL_RESULTS_END -->
 
 ## Run it locally
@@ -213,7 +245,7 @@ Requirements: Node 22+ (the seed script uses Node's built-in TypeScript strippin
 ```bash
 npm install
 npm --prefix web install
-echo "GEMINI_API_KEY=your-key" > .dev.vars          # only Genie needs it; the API and MCP server work without
+cp .env.example .dev.vars                            # then set GEMINI_API_KEY (only Genie needs it)
 npm run db:migrate:local                             # schema + seed into a local D1 (SQLite)
 npm run build:web
 npm run dev                                          # http://localhost:8787
@@ -236,6 +268,21 @@ contract test against a local Worker on every push.
 
 Deploy: `npx wrangler d1 create twiggy` (put the id in `wrangler.jsonc`), `npm run db:migrate:remote`,
 `npx wrangler secret put GEMINI_API_KEY`, `npm run deploy`.
+
+## AI usage log
+
+* **Genie at runtime:** Google Gemini (`gemini-3.5-flash-lite`, fallback `gemini-3.1-flash-lite`) through the REST API with function
+  calling. Every turn's tokens and cost are stored in `llm_usage` and shown under each reply.
+* **Building it:** I used Claude Code (Anthropic) as a coding assistant, including sub-agents for parallel work: the React front end was
+  drafted by a sub-agent with a front-end design skill, then reviewed and driven in headless Chrome
+  ([web/scripts/](web/scripts/)). Architecture, the guardrail design (code gate, confirmation ids, seed-time sanitiser) and the eval
+  method were decided up front, and every change was checked by the unit tests, the MCP contract test and the eval rather than trusted.
+* **Where AI output was wrong and got fixed:** the first model choice (`gemini-2.5-flash`) was retired for new keys; search ranked "10
+  paneer biryanis" badly and a restaurant named "Biryani Express 93" matched every biryani query (caught by the contract test, fixed by
+  match flags); a "swap for less spicy" picked a variant of the same dish; the agent once ordered ₹272 after the user said "under 150"
+  (fixed with a code guardrail, not a prompt tweak); the eval runner missed questions that did not end with "?"; on 27 Dec the full eval caught a turn that ended with an empty reply after
+  8 tool calls (fixed in code: last-step calls are never executed and an empty turn gets a reply written from the cart).
+* **Data:** the dataset is used as supplied. Injected restaurant descriptions are sanitised at seed time; nothing in `data/` was edited.
 
 ## Design notes and trade-offs
 

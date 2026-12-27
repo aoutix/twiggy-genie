@@ -148,7 +148,7 @@ export function OrderCard({ order }: { order: Order }) {
         <span className="card__sub num">{order.order_id}</span>
       </div>
       <p className="order__line">
-        {order.restaurant?.name} · {order.items.reduce((n, i) => n + i.quantity, 0)} items · <span className="num">{rupees(order.total)}</span>
+        {order.restaurant?.name} · {order.items.reduce((n, i) => n + i.quantity, 0)} {order.items.reduce((n, i) => n + i.quantity, 0) === 1 ? "item" : "items"} · <span className="num">{rupees(order.total)}</span>
         {!cancelled && order.status !== "DELIVERED" && order.eta_at && <> · due by {clockTime(order.eta_at)}</>}
       </p>
       <ol className="timeline" aria-label="Order status">

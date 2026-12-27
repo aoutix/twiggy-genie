@@ -491,7 +491,9 @@ select.input { appearance: none; padding-right: 40px;
   border: 1px solid var(--line-strong); background: var(--surface); transition: border-color 140ms var(--ease), box-shadow 140ms var(--ease); }
 .composer:focus-within { border-color: var(--action); box-shadow: 0 0 0 3px rgb(90 185 252 / .2); }
 .composer textarea { flex: 1; min-height: 44px; max-height: 180px; resize: none; border: 0; background: none; padding: 10px 0; line-height: 1.5; font-size: 16px; }
+/* the ring moves to the pill so it follows its rounded shape */
 .composer textarea:focus-visible { outline: none; }
+.composer:has(textarea:focus-visible) { outline: 2px solid var(--action); outline-offset: 2px; }
 .composer textarea::placeholder { color: var(--muted); }
 .composer__send { width: 44px; height: 44px; flex: none; display: grid; place-items: center; border-radius: 50%; border: 0;
   background: var(--action); color: var(--action-ink); transition: transform var(--m-out) var(--ease), background-color var(--m-out) var(--ease), opacity var(--m-out); }
